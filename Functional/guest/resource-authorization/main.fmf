@@ -8,7 +8,7 @@ component:
 test: ./runtest.sh
 framework: beakerlib
 tag:
-  - CI-Tier-1-guest
+  - CI-Tier-1
 tier: '1'
 require:
   - trustee-guest-components
