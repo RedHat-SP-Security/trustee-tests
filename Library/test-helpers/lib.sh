@@ -71,6 +71,15 @@ export TRUSTEE_KBS_RESOURCE_POLICY_FILE="${TRUSTEE_KBS_RESOURCE_POLICY_FILE:-}"
 export TRUSTEE_KBS_AS_WORK_DIR="${TRUSTEE_KBS_AS_WORK_DIR:-}"
 export TRUSTEE_KBS_STORAGE_DIR="${TRUSTEE_KBS_STORAGE_DIR:-}"
 
+# KBS server settings used by trusteeStartPackagedKbs. The server
+# listens on SERVER_IP:SERVER_PORT like the other KBS flavors.
+export KBS_CONFIG="${KBS_CONFIG:-kbs-config.toml}"
+export KBS_LOG="${KBS_LOG:-kbs.log}"
+# PID of the KBS server started by trusteeStartPackagedKbs or
+# trusteeStartKbsServer, usable by tests e.g. for
+# 'rlAssertExists /proc/$KBS_PID'
+export KBS_PID=""
+
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Functions
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1279,6 +1288,238 @@ trusteeStopKbsContainer() {
 
     rlRun "podman stop ${container_name} 2>/dev/null || true" 0,1 "Stop KBS container"
     rlRun "podman rm -f ${container_name} 2>/dev/null || true" 0,1 "Remove KBS container"
+}
+
+true <<'=cut'
+=pod
+
+=head2 trusteeStartPackagedKbs
+
+Starts the KBS server from the trustee-kbs RPM (/usr/bin/kbs) in the
+background with a minimal pure-broker configuration and waits until it
+accepts HTTP requests.
+
+    trusteeStartPackagedKbs
+
+The configuration file (C<kbs-config.toml> by default) and the
+server log (C<kbs.log> by default) are created in the current
+working directory, so the function should be called after the test
+switched to its temporary directory. Any already running instance of
+the packaged KBS server is stopped first to get a clean state. The
+readiness probe also serves as a warm-up request, so memory baselines
+measured right after a successful start already include the runtime
+allocations of a processed request. When the server does not become
+ready in time, or its process dies during startup, the started process
+is cleaned up before the function reports the failure.
+
+The server listens on C<SERVER_IP>:C<SERVER_PORT>. On success the PID
+of the server is stored in the C<KBS_PID> variable (the same global
+variable used by trusteeStartKbsServer) and the function returns 0.
+
+=cut
+
+trusteeStartPackagedKbs() {
+    # Stop any leftover packaged KBS instance so the port is free
+    trusteeStopPackagedKbs
+
+    # Minimal pure-broker configuration, plain HTTP. No plugins and no
+    # attestation service are configured: the HTTP API itself is
+    # reachable and answers requests without them.
+    cat > "${KBS_CONFIG}" <<EOF
+[http_server]
+insecure_http = true
+sockets = ["${SERVER_IP}:${SERVER_PORT}"]
+
+[admin]
+insecure_api = true
+
+[attestation_token]
+insecure_key = true
+EOF
+    rlLog "Created KBS config ${KBS_CONFIG}"
+
+    /usr/bin/kbs --config-file "${KBS_CONFIG}" &> "${KBS_LOG}" &
+    KBS_PID=$!
+    export KBS_PID
+
+    if [[ ! -d "/proc/${KBS_PID}" ]]; then
+        rlFail "packaged KBS server process is not running"
+        return 1
+    fi
+
+    # Wait until the server answers requests. Binding the socket can
+    # take a moment after the process is started, so a fixed sleep is
+    # not reliable on slower machines. Fail fast when the process dies
+    # instead of waiting for the whole probe window.
+    local attempt
+    for attempt in $(seq 1 15); do
+        if [[ ! -d "/proc/${KBS_PID}" ]]; then
+            rlFail "packaged KBS server process died during startup"
+            rlLog "=== packaged KBS server log ==="
+            cat "${KBS_LOG}" || true
+            trusteeStopPackagedKbs
+            return 1
+        fi
+        # --noproxy: the server is local, a configured HTTP proxy would
+        # receive the request bodies instead of the KBS server
+        if curl -s --noproxy '*' -o /dev/null --max-time 2 -X POST --data-binary '' \
+            "http://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"; then
+            rlLog "packaged KBS server started with PID ${KBS_PID}"
+            return 0
+        fi
+        sleep 1
+    done
+
+    rlFail "packaged KBS server did not accept requests within 45 seconds"
+    rlLog "=== packaged KBS server log ==="
+    cat "${KBS_LOG}" || true
+    # Clean up the nonresponsive process so it cannot keep the port
+    # busy for the next test (also clears KBS_PID)
+    trusteeStopPackagedKbs
+    return 1
+}
+
+true <<'=cut'
+=pod
+
+=head2 trusteeStopPackagedKbs
+
+Stops the KBS server started by trusteeStartPackagedKbs.
+
+    trusteeStopPackagedKbs
+
+Stops the process stored in C<KBS_PID> and then makes sure no
+other instance of the packaged KBS server is left running, escalating
+to SIGKILL when the server does not exit gracefully. After the server
+is stopped the C<KBS_PID> variable is cleared so that later checks
+cannot match a recycled PID of an unrelated process. It is safe to
+call the function even when no server is running, so it can be used
+directly in the cleanup phase.
+
+=cut
+
+trusteeStopPackagedKbs() {
+    # Only signal the PID when it really belongs to the packaged KBS
+    # binary, so an upstream server tracked in the same KBS_PID
+    # variable survives this cleanup
+    if [[ -n "${KBS_PID}" ]] && grep -q '^/usr/bin/kbs ' "/proc/${KBS_PID}/cmdline" 2>/dev/null; then
+        kill "${KBS_PID}" 2>/dev/null || true
+    fi
+
+    # Make sure no packaged KBS instance survives, even one not started
+    # by us. The pattern is anchored and requires the trailing space so
+    # it cannot match /usr/bin/kbs-client or unrelated command lines.
+    pkill -f '^/usr/bin/kbs ' 2>/dev/null || true
+
+    # Give the server a moment to exit, then force-kill it so a stuck
+    # process cannot keep the port busy for the next test
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        pgrep -f '^/usr/bin/kbs ' &>/dev/null || break
+        sleep 1
+    done
+    if pgrep -f '^/usr/bin/kbs ' &>/dev/null; then
+        rlLog "packaged KBS server did not exit gracefully, forcing stop"
+        pkill -9 -f '^/usr/bin/kbs ' 2>/dev/null || true
+    fi
+
+    # Forget the PID so later checks cannot match a recycled PID of an
+    # unrelated process
+    KBS_PID=""
+    rlLog "packaged KBS server stopped"
+}
+
+true <<'=cut'
+=pod
+
+=head2 trusteeGetKbsVmPeak
+
+Prints the peak virtual memory size of the running KBS server in KiB,
+taken from the process stored in the C<KBS_PID> variable. Fails when
+the PID is empty or its command line does not belong to a KBS binary,
+so a stale or recycled PID cannot silently report the memory of an
+unrelated process.
+
+    trusteeGetKbsVmPeak
+
+Works with any KBS server started by the library (trusteeStartKbsServer
+or trusteeStartPackagedKbs). VmPeak keeps the high-water mark even
+after memory is freed, so temporary allocations such as decoder buffers
+are still visible after the requests that caused them finished.
+
+=cut
+
+trusteeGetKbsVmPeak() {
+    # Guard against an empty, stale or recycled PID: without the
+    # command line check a recycled PID would silently report the
+    # memory of an unrelated process
+    if [[ -z "${KBS_PID}" ]] || ! grep -Eq '^(/usr/bin/kbs|/usr/local/bin/kbs) ' "/proc/${KBS_PID}/cmdline" 2>/dev/null; then
+        rlFail "trusteeGetKbsVmPeak: no running KBS server (KBS_PID='${KBS_PID}')"
+        return 1
+    fi
+    awk '/^VmPeak:/ { print $2 }' /proc/${KBS_PID}/status
+}
+
+true <<'=cut'
+=pod
+
+=head2 trusteeKbsPostBody
+
+Sends the given file as the body of a POST request to the HTTP API of
+the running KBS server and prints the response body followed by
+the HTTP status code on the last line.
+
+    trusteeKbsPostBody BODY_FILE [CONTENT_ENCODING]
+
+=over
+
+=item BODY_FILE
+
+Path of the file sent as the request body.
+
+=item CONTENT_ENCODING
+
+Optional value of the Content-Encoding request header (for example
+C<br> or C<zstd>). When omitted the body is sent uncompressed.
+
+=back
+
+The request targets /kbs/v0/auth on C<SERVER_IP>:C<SERVER_PORT> using
+the scheme selected by C<HTTP_MODE> (C<http> by default; with C<https>
+the certificate verification is skipped because tests use self-signed
+certificates), so it works with any KBS server started by the library.
+Requests bypass configured HTTP proxies. Without a configured
+attestation service or plugins the endpoint answers with an error
+status, but the request is still fully processed by the server HTTP
+layer, which is what tests exercising the API itself need.
+
+=cut
+
+trusteeKbsPostBody() {
+    local body_file="$1"
+    local encoding="${2:-}"
+
+    # Fail explicitly when the body is missing: curl would exit with
+    # code 26 and print no usable output for the caller to parse
+    if [[ ! -f "${body_file}" ]]; then
+        rlFail "trusteeKbsPostBody: body file '${body_file}' not found"
+        return 1
+    fi
+
+    local scheme="${HTTP_MODE:-http}"
+    # --noproxy: the server is local, a configured HTTP proxy would
+    # receive the request bodies instead of the KBS server
+    local curl_args=(-s --noproxy '*' -w '\n%{http_code}' --max-time 10
+        -X POST --data-binary @"${body_file}")
+    if [[ "${scheme}" == "https" ]]; then
+        # Tests use self-signed certificates, skip their verification
+        curl_args+=(-k)
+    fi
+    if [[ -n "${encoding}" ]]; then
+        curl_args+=(-H "Content-Encoding: ${encoding}")
+    fi
+
+    curl "${curl_args[@]}" "${scheme}://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"
 }
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
