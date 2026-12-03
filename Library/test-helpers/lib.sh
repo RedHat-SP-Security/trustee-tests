@@ -1401,8 +1401,11 @@ directly in the cleanup phase.
 trusteeStopPackagedKbs() {
     # Only signal the PID when it really belongs to the packaged KBS
     # binary, so an upstream server tracked in the same KBS_PID
-    # variable survives this cleanup
-    if [[ -n "${KBS_PID}" ]] && grep -q '^/usr/bin/kbs ' "/proc/${KBS_PID}/cmdline" 2>/dev/null; then
+    # variable survives this cleanup. Note: /proc/PID/cmdline separates
+    # arguments with NUL bytes, they must be converted to spaces before
+    # the pattern (which requires the trailing space so it cannot match
+    # /usr/bin/kbs-client) can match.
+    if [[ -n "${KBS_PID}" ]] && tr '\0' ' ' < "/proc/${KBS_PID}/cmdline" 2>/dev/null | grep -q '^/usr/bin/kbs '; then
         kill "${KBS_PID}" 2>/dev/null || true
     fi
 
@@ -1452,8 +1455,9 @@ are still visible after the requests that caused them finished.
 trusteeGetKbsVmPeak() {
     # Guard against an empty, stale or recycled PID: without the
     # command line check a recycled PID would silently report the
-    # memory of an unrelated process
-    if [[ -z "${KBS_PID}" ]] || ! grep -Eq '^(/usr/bin/kbs|/usr/local/bin/kbs) ' "/proc/${KBS_PID}/cmdline" 2>/dev/null; then
+    # memory of an unrelated process. The arguments in /proc/PID/cmdline
+    # are NUL-separated, they must be converted to spaces first.
+    if [[ -z "${KBS_PID}" ]] || ! tr '\0' ' ' < "/proc/${KBS_PID}/cmdline" 2>/dev/null | grep -Eq '^(/usr/bin/kbs|/usr/local/bin/kbs) '; then
         rlFail "trusteeGetKbsVmPeak: no running KBS server (KBS_PID='${KBS_PID}')"
         return 1
     fi
@@ -1500,8 +1504,9 @@ trusteeKbsPostBody() {
     local encoding="${2:-}"
 
     # Fail explicitly when the body is missing: curl would exit with
-    # code 26 and print no usable output for the caller to parse
-    if [[ ! -f "${body_file}" ]]; then
+    # code 26 and print no usable output for the caller to parse.
+    # -e instead of -f so special files like /dev/null still work.
+    if [[ ! -e "${body_file}" ]]; then
         rlFail "trusteeKbsPostBody: body file '${body_file}' not found"
         return 1
     fi
