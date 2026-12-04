@@ -1107,9 +1107,25 @@ trusteeStartKbsServer() {
     # Capture the PID of the last background command.
     # KBS_PID is intentionally global so it can be used by other functions.
     KBS_PID=$!
-    # Give the server a moment to start up.
-    rlRun "sleep 4" 0 "Wait for KBS to initialize"
-    rlAssertExists "/proc/${KBS_PID}" "KBS server process (PID ${KBS_PID}) should be running"
+    # Wait until the server answers HTTP requests - a live process alone
+    # does not prove the API is serving (see trusteeStartKbsContainer).
+    local scheme="http"
+    [[ "${HTTP_MODE}" == "https" ]] && scheme="https"
+    local probe_url="${scheme}://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"
+    local curl_args=(-s -o /dev/null --max-time 2 -X POST --data-binary '')
+    [[ "$scheme" == "https" ]] && curl_args+=(-k)
+    local attempt ready=0
+    for attempt in $(seq 1 15); do
+        curl "${curl_args[@]}" "${probe_url}" && { ready=1; break; }
+        [[ -d "/proc/${KBS_PID}" ]] || break
+        sleep 1
+    done
+    if [[ "${ready}" != 1 ]]; then
+        rlFail "KBS server did not answer requests on ${probe_url} within 15 seconds"
+        rlLog "=== KBS server log ==="
+        cat "${log_file}" || true
+        return 1
+    fi
     rlLog "KBS server started successfully with PID ${KBS_PID}."
 }
 
@@ -1250,15 +1266,36 @@ trusteeStartKbsContainer() {
         /usr/local/bin/kbs --config-file ${config_file}" \
         0 "Start KBS container"
 
-    rlRun "sleep 4" 0 "Wait for KBS to initialize"
-
-    # Verify the container is running
-    if ! podman ps --filter "name=${container_name}" --filter "status=running" --format '{{.Names}}' | grep -q "${container_name}"; then
-        rlFail "KBS container is not running"
+    # Wait until the KBS HTTP API answers requests. A running container
+    # alone does not prove the API is serving: a protocol or config
+    # mismatch only shows up when the first request hits the server (for
+    # example an RCAR protocol version mismatch between the image and the
+    # client rejects every POST /kbs/v0/auth with 401), so probe the auth
+    # endpoint directly - any HTTP response, including an error status,
+    # means the server is up and processing requests.
+    local scheme="http"
+    [[ "${HTTP_MODE}" == "https" ]] && scheme="https"
+    local probe_url="${scheme}://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"
+    local curl_args=(-s -o /dev/null --max-time 2 -X POST --data-binary '')
+    [[ "$scheme" == "https" ]] && curl_args+=(-k)
+    local attempt ready=0
+    for attempt in $(seq 1 15); do
+        if curl "${curl_args[@]}" "${probe_url}"; then
+            ready=1
+            break
+        fi
+        # bail out early when the container itself died
+        podman ps --filter "name=${container_name}" --filter "status=running" \
+            --format '{{.Names}}' | grep -q "${container_name}" || break
+        sleep 1
+    done
+    if [[ "${ready}" != 1 ]]; then
+        rlFail "KBS did not answer requests on ${probe_url} within 15 seconds"
         rlLog "=== KBS container log ==="
         podman logs "${container_name}" 2>&1
         rlDie "KBS failed to start"
     fi
+    rlLog "KBS container ${container_name} is ready on ${probe_url}"
 }
 
 true <<'=cut'
