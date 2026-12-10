@@ -1335,6 +1335,11 @@ insecure_api = true
 
 [attestation_token]
 insecure_key = true
+
+# kbs creates this file at startup, keep it in the working directory so
+# it stays writable on read-only systems (Image Mode /opt)
+[policy_engine]
+policy_path = "${PWD}/policy.rego"
 EOF
     rlLog "Created KBS config ${KBS_CONFIG}"
 
@@ -1357,6 +1362,16 @@ EOF
             rlFail "packaged KBS server process died during startup"
             rlLog "=== packaged KBS server log ==="
             cat "${KBS_LOG}" || true
+            # Collect the reason the server died: the exit status reveals
+            # the killing signal (128+N), kernel and audit messages reveal
+            # SELinux denials or crashes that produce no output at all.
+            wait "${KBS_PID}" 2>/dev/null
+            local exit_code=$?
+            rlLog "packaged KBS exit status: ${exit_code} (139=SIGSEGV, 132=SIGILL, 137=SIGKILL, 126=exec denied)"
+            rlLog "=== recent kernel messages ==="
+            dmesg 2>/dev/null | tail -15 || true
+            rlLog "=== recent SELinux denials ==="
+            ausearch -m AVC -ts recent 2>&1 | tail -15 || true
             trusteeStopPackagedKbs
             return 1
         fi
