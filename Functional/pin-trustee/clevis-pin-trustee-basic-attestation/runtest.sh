@@ -42,8 +42,13 @@
 #
 # The container image is pinned to a specific version because
 # the RCAR protocol version must match exactly between client
-# and server (strict =X.Y.Z check). The trustee-guest-components
-# RPM uses protocol 0.2.0; :latest uses 0.4.0 (incompatible).
+# and server (strict =X.Y.Z check). Functional/main.fmf selects
+# a verified image per distro according to the trustee-guest-
+# components version shipped there (legacy clients speak RCAR
+# 0.2.0, v0.22 and newer speak 0.4.0); the historical 0.2.0-era
+# pin stays as the fallback. The TRUSTEE_KBS_PROFILE selected
+# alongside the image also drives the config format and the
+# filesystem layout for resources and policies.
 #
 # Chain:
 #   clevis encrypt trustee '<config>'
@@ -59,22 +64,41 @@
 # Should be set in main.fmf
 HTTP_MODE="${HTTP_MODE:-http}"
 
+# Attestation mode:
+#   mock (default) - the sample attester fallback is used on non-TEE
+#     hardware with allow_all policies; runs on plain VMs (tier plans)
+#   real - requires a confidential VM: trustee-attester must use the
+#     real TEE attester (AMD SEV-SNP / Intel TDX); the test fails fast
+#     without TEE hardware and asserts the sample fallback did not run
+#     (set by /Plans/clevis-pin-trustee)
+ATTESTATION_MODE="${ATTESTATION_MODE:-mock}"
+if [[ "${ATTESTATION_MODE}" != "mock" && "${ATTESTATION_MODE}" != "real" ]]; then
+    echo "Invalid ATTESTATION_MODE '${ATTESTATION_MODE}', must be 'mock' or 'real'" >&2
+    exit 1
+fi
+
 # Test key in the format clevis-pin-trustee expects.
 TEST_KEY_JSON='{"key_type":"oct","key":"2b442dd5db4478367729ef8bbf2e7480"}'
 TEST_KEY_PATH="default/keys/clevis-test-key"
 TEST_PLAINTEXT="Hello from clevis-pin-trustee minimal test"
 
-# KBS filesystem paths (must match kbs-config.toml created by trusteeCreateKbsConfig)
-KBS_REPO_DIR="/opt/confidential-containers/kbs/repository"
-KBS_POLICY_DIR="/opa/confidential-containers/kbs"
-AS_WORK_DIR="/opt/confidential-containers/attestation-service"
+# KBS filesystem paths come from the TRUSTEE_KBS_* variables selected by
+# trusteeSelectCompatibility (legacy or v022 profile) - do not hardcode
+# them here, the two KBS generations use different layouts.
 
 # KBS container settings
-# The image must match the RCAR protocol version used by the RPM trustee-attester.
-# The trustee-guest-components RPM sends RCAR protocol 0.2.0.
-# The :latest tag uses protocol 0.4.0 (incompatible). This commit is from
-# the v0.13.0 era (May 2025) which uses protocol 0.2.0.
-KBS_IMAGE="${KBS_IMAGE:-ghcr.io/confidential-containers/staged-images/kbs:a150bcccf847361593a53df0e044ddbc07914ced}"
+# The KBS container image must match the RCAR protocol version of the
+# trustee-guest-components RPM embedded in clevis-pin-trustee - the KBS
+# server enforces a strict =X.Y.Z protocol match on POST /kbs/v0/auth
+# and rejects everything else with 401 RcarAuthFailed ("KBS Client
+# Protocol Version Mismatch"). Functional/main.fmf may select
+# TRUSTEE_GUEST_COMPONENTS_KBS_IMAGE and TRUSTEE_KBS_PROFILE per distro
+# (verified image/vendor combinations); honor them. When neither is set
+# (e.g. on distros without an fmf mapping), trusteeRequireKbsImage
+# fills in a profile-matched fallback after the profile has been
+# selected, so the image always belongs to the same KBS generation as
+# the config and filesystem layout - never mix the generations.
+KBS_IMAGE="${KBS_IMAGE:-${TRUSTEE_GUEST_COMPONENTS_KBS_IMAGE:-}}"
 KBS_CONTAINER="kbs-clevis-test"
 
 rlJournalStart
@@ -91,6 +115,13 @@ rlJournalStart
         rlRun "which trustee-attester" 0 "trustee-attester must be available"
         rlRun "which podman" 0 "podman must be available"
 
+        # Real-attestation mode requires actual TEE hardware; fail fast
+        # with a clear message instead of failing later on attestation
+        if [[ "${ATTESTATION_MODE}" == "real" ]]; then
+            rlRun "ls /dev/sev* /dev/tdx* 2>/dev/null" 0 "TEE device must be present (confidential VM required)"
+            rlLog "ATTESTATION_MODE=real: real TEE attester will be used"
+        fi
+
         # Set up HTTPS if needed
         if [[ "$HTTP_MODE" == "https" ]]; then
             HTTPS_CERTS="--cert-file ${PWD}/HttpsCerts/host.crt"
@@ -103,27 +134,47 @@ rlJournalStart
         # Generate TEE key pair (RSA, public key deployed to KBS repository)
         trusteeGenerateTeeKey
 
-        # Create KBS config (insecure_key=true, coco_as_builtin AS)
+        # Create KBS config; this also selects the TRUSTEE_KBS_PROFILE
+        # (from the environment or from the installed
+        # trustee-guest-components version) together with the matching
+        # TRUSTEE_KBS_* filesystem layout
         trusteeCreateKbsConfig "${HTTP_MODE}"
 
+        # Fill in a profile-matched KBS image when none was provided
+        trusteeRequireKbsImage "${KBS_IMAGE}"
+
+        # The resource identifier the client asks for is
+        # profile-specific: the v022 client expects the kbs:/// URI
+        # scheme while the legacy client uses the plain repository path
+        TEST_KEY_URI=$(trusteeResourceUri "${TEST_KEY_PATH}")
+        rlLog "Resource URI for this profile: ${TEST_KEY_URI}"
+
         # ---- Place resources and policy in filesystem ----
+        # The layout is profile-specific (see trusteeSelectCompatibility):
+        # the legacy KBS reads nested resource directories, a resource
+        # policy from the policy path and an AS policy from its work_dir;
+        # the v022 KBS keeps every resource as a single flat file in a
+        # local_fs kv storage (trusteeResourceFile encodes the path) and
+        # only needs the resource policy to be provisioned.
 
         # 1. KBS resource access policy (allow_all)
-        rlRun "mkdir -p ${KBS_POLICY_DIR}" 0 "Create KBS policy directory"
-        rlRun "printf '%s\n' 'package policy' '' 'default allow = true' > '${KBS_POLICY_DIR}/policy.rego'" \
+        rlRun "mkdir -p '${TRUSTEE_KBS_POLICY_DIR}' '${TRUSTEE_KBS_AS_WORK_DIR}/opa'" \
+            0 "Create KBS policy directories"
+        rlRun "printf '%s\n' 'package policy' '' 'default allow = true' > '${TRUSTEE_KBS_RESOURCE_POLICY_FILE}'" \
             0 "Write KBS resource access policy"
-        rlAssertExists "${KBS_POLICY_DIR}/policy.rego" "KBS resource policy file"
+        rlAssertExists "${TRUSTEE_KBS_RESOURCE_POLICY_FILE}" "KBS resource policy file"
 
-        # 2. Attestation service policy (allow_all for sample attester evidence)
-        rlRun "mkdir -p ${AS_WORK_DIR}/opa" 0 "Create AS OPA policy directory"
-        rlRun "printf '%s\n' 'package policy' '' 'default allow = true' > '${AS_WORK_DIR}/opa/default.rego'" \
-            0 "Write AS attestation policy"
-        rlAssertExists "${AS_WORK_DIR}/opa/default.rego" "AS attestation policy file"
+        # 2. Attestation service policy (allow_all for sample attester
+        #    evidence) - only the legacy KBS generation reads it from a file
+        if [[ "${TRUSTEE_KBS_PROFILE}" == "legacy" ]]; then
+            rlRun "printf '%s\n' 'package policy' '' 'default allow = true' > '${TRUSTEE_KBS_AS_WORK_DIR}/opa/default.rego'" \
+                0 "Write AS attestation policy"
+            rlAssertExists "${TRUSTEE_KBS_AS_WORK_DIR}/opa/default.rego" "AS attestation policy file"
+        fi
 
-        # 3. Test key resource in KBS repository
-        RESOURCE_FILE="${KBS_REPO_DIR}/${TEST_KEY_PATH}"
-        RESOURCE_DIR=$(dirname "${RESOURCE_FILE}")
-        rlRun "mkdir -p ${RESOURCE_DIR}" 0 "Create resource directory"
+        # 3. Test key resource in the KBS repository
+        RESOURCE_FILE=$(trusteeResourceFile "${TEST_KEY_PATH}")
+        rlRun "mkdir -p '$(dirname "${RESOURCE_FILE}")'" 0 "Create resource directory"
         rlRun "echo -n '${TEST_KEY_JSON}' > '${RESOURCE_FILE}'" 0 "Write test key resource"
         rlAssertExists "${RESOURCE_FILE}" "Test key resource file"
 
@@ -133,6 +184,25 @@ rlJournalStart
         # The container image is built with coco-as-builtin support.
         trusteeStartKbsContainer "${KBS_CONTAINER}" "${KBS_IMAGE}"
     rlPhaseEnd
+
+    if [[ "${ATTESTATION_MODE}" == "real" ]]; then
+        # Log the TEE environment and run a direct attestation attempt so
+        # that a real-attestation failure can be told apart from a
+        # clevis-pin-trustee problem.
+        rlPhaseStartTest "Log TEE environment and direct attestation"
+            rlLog "=== TEE devices ==="
+            ls -la /dev/sev* /dev/tdx* 2>&1 | while read -r line; do rlLog "$line"; done
+            rlLog "=== TEE-related kernel modules ==="
+            lsmod | grep -iE 'sev|tdx|kvm' | while read -r line; do rlLog "$line"; done
+            rlLog "=== dmesg TEE/confidential entries ==="
+            dmesg 2>/dev/null | grep -iE 'sev|tdx|confidential' | tail -10 | while read -r line; do rlLog "$line"; done
+            rlLog "=== trustee-attester version ==="
+            trustee-attester --version 2>&1 | while read -r line; do rlLog "$line"; done
+            rlLog "=== Direct attestation attempt (diagnostics) ==="
+            rlRun "trustee-attester --url '${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}' ${HTTPS_CERTS} \
+                get-resource --path '${TEST_KEY_URI}'" 0-255 "Direct get-resource via trustee-attester"
+        rlPhaseEnd
+    fi
 
     # ==================================================================
     #   TEST 1: clevis encrypt + decrypt round-trip
@@ -148,11 +218,23 @@ rlJournalStart
             CERT_VALUE=""
         fi
 
-        CLEVIS_CONFIG="{\"servers\":[{\"url\":\"${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}\",\"cert\":\"${CERT_VALUE}\"}],\"path\":\"${TEST_KEY_PATH}\"}"
+        CLEVIS_CONFIG="{\"servers\":[{\"url\":\"${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}\",\"cert\":\"${CERT_VALUE}\"}],\"path\":\"${TEST_KEY_URI}\"}"
         rlLog "Clevis trustee config: ${CLEVIS_CONFIG}"
 
         # Encrypt
         rlRun 'echo -n "${TEST_PLAINTEXT}" | clevis encrypt trustee "${CLEVIS_CONFIG}" > "${TMP_DIR}/encrypted.jwe" 2> "${TMP_DIR}/encrypt.log"' 0 "clevis encrypt trustee"
+
+        # In real-attestation mode the sample-attester fallback must not
+        # have been used - the round-trip must have gone through the
+        # hardware TEE attester
+        if [[ "${ATTESTATION_MODE}" == "real" ]]; then
+            rlAssertNotGrep "Sample Attester" "${TMP_DIR}/encrypt.log" \
+                "real attestation mode: the sample attester fallback was not used"
+            if [[ -s "${TMP_DIR}/encrypt.log" ]]; then
+                rlLog "=== clevis encrypt stderr ==="
+                rlLog "$(cat "${TMP_DIR}/encrypt.log")"
+            fi
+        fi
 
         # Decrypt
         rlRun 'clevis decrypt < "${TMP_DIR}/encrypted.jwe" > "${TMP_DIR}/decrypted.txt" 2> "${TMP_DIR}/decrypt.log"' 0 "clevis decrypt"
@@ -195,10 +277,16 @@ rlJournalStart
         rlRun "rm -rf AdminKeys"
         rlRun "rm -rf TeeKeys"
         rlRun "rm -rf config"
-        # Clean up filesystem artifacts
-        rlRun "rm -f ${KBS_POLICY_DIR}/policy.rego"
-        rlRun "rm -f ${AS_WORK_DIR}/opa/default.rego"
-        rlRun "rm -f ${KBS_REPO_DIR}/${TEST_KEY_PATH}"
+        # Clean up filesystem artifacts (profile-specific paths); the AS
+        # policy is only removed when this test created it (legacy profile)
+        rlRun "rm -f '${RESOURCE_FILE}' '${TRUSTEE_KBS_REPO_DIR}/tee_pubkey.pem'" \
+            0 "Remove test resource and TEE public key"
+        if [[ "${TRUSTEE_KBS_PROFILE}" == "legacy" ]]; then
+            rlRun "rm -f '${TRUSTEE_KBS_RESOURCE_POLICY_FILE}' '${TRUSTEE_KBS_AS_WORK_DIR}/opa/default.rego'" \
+                0 "Remove test policies"
+        else
+            rlRun "rm -f '${TRUSTEE_KBS_RESOURCE_POLICY_FILE}'" 0 "Remove test resource policy"
+        fi
         if [[ "$HTTP_MODE" == "https" ]]; then
             rlRun "rm -rf HttpsCerts"
         fi

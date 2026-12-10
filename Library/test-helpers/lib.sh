@@ -1107,9 +1107,17 @@ trusteeStartKbsServer() {
     # Capture the PID of the last background command.
     # KBS_PID is intentionally global so it can be used by other functions.
     KBS_PID=$!
-    # Give the server a moment to start up.
-    rlRun "sleep 4" 0 "Wait for KBS to initialize"
-    rlAssertExists "/proc/${KBS_PID}" "KBS server process (PID ${KBS_PID}) should be running"
+    # Wait until the server answers HTTP requests - a live process alone
+    # does not prove the API is serving (see trusteeStartKbsContainer).
+    local probe_url
+    probe_url=$(__trusteeKbsProbeUrl "${config_file}")
+    if ! __trusteeKbsWaitReady "${probe_url}" "[[ -d /proc/${KBS_PID} ]]"; then
+        rlLog "=== KBS server log ==="
+        cat "${log_file}" || true
+        # do not leave a broken server holding the listening port
+        kill "${KBS_PID}" 2>/dev/null || true
+        rlDie "KBS server failed to start (no usable answer on ${probe_url})"
+    fi
     rlLog "KBS server started successfully with PID ${KBS_PID}."
 }
 
@@ -1211,6 +1219,55 @@ The function will rlDie if the container fails to start.
 
 =cut
 
+# Derive the readiness-probe URL for a KBS config file: read the listen
+# socket and the HTTP scheme from the config, falling back to the library
+# globals. Used by the KBS start helpers so the probe always targets the
+# endpoint the server was actually configured with.
+__trusteeKbsProbeUrl() {
+    local config_file="$1"
+    local scheme="http" ip="${SERVER_IP:-127.0.0.1}" port="${SERVER_PORT:-8080}" socket
+    if [[ -r "${config_file}" ]]; then
+        socket=$(grep -oE 'sockets *= *\[[^]]*\]' "${config_file}" 2>/dev/null \
+            | grep -oE '[0-9a-fA-F:.]+:[0-9]+' | head -1)
+        [[ -n "${socket}" ]] && { ip="${socket%:*}"; port="${socket##*:}"; }
+        if grep -qE 'insecure_http *= *false' "${config_file}" 2>/dev/null \
+            || grep -qE '^[[:space:]]*private_key *=' "${config_file}" 2>/dev/null; then
+            scheme="https"
+        fi
+    fi
+    printf '%s://%s:%s/kbs/v0/auth' "${scheme}" "${ip}" "${port}"
+}
+
+# Probe a started KBS until it answers HTTP requests or the deadline
+# passes; fails fast (with the KBS log shown by the caller) when the
+# server rejects every request with an RCAR protocol version mismatch.
+# Returns 0 when the server is ready, 1 otherwise.
+#   __trusteeKbsWaitReady PROBE_URL CHECK_ALIVE_CMD
+__trusteeKbsWaitReady() {
+    local probe_url="$1" check_alive="$2"
+    local curl_args=(-s --max-time 2 --noproxy '*' -X POST --data-binary '')
+    [[ "${probe_url}" == https:* ]] && curl_args+=(-k)
+    local deadline=$(( $(date +%s) + 15 )) response
+    while (( $(date +%s) < deadline )); do
+        response=$(curl "${curl_args[@]}" "${probe_url}" 2>/dev/null) && {
+            # any HTTP response means the server is up and processing
+            # requests; an authentication error for an empty attestation
+            # is expected from a healthy server. A protocol version
+            # mismatch, however, means the server will reject every
+            # request - fail fast instead of letting the client hang.
+            if grep -q "Protocol Version Mismatch" <<< "${response:-}"; then
+                rlFail "KBS on ${probe_url} rejects all requests: RCAR protocol version mismatch (KBS image does not match the client generation)"
+                return 1
+            fi
+            return 0
+        }
+        # bail out early when the server process/container died
+        eval "${check_alive}" || break
+        sleep 1
+    done
+    return 1
+}
+
 trusteeStartKbsContainer() {
     trusteeSelectCompatibility
 
@@ -1250,15 +1307,23 @@ trusteeStartKbsContainer() {
         /usr/local/bin/kbs --config-file ${config_file}" \
         0 "Start KBS container"
 
-    rlRun "sleep 4" 0 "Wait for KBS to initialize"
-
-    # Verify the container is running
-    if ! podman ps --filter "name=${container_name}" --filter "status=running" --format '{{.Names}}' | grep -q "${container_name}"; then
-        rlFail "KBS container is not running"
+    # Wait until the KBS HTTP API answers requests. A running container
+    # alone does not prove the API is serving: a protocol or config
+    # mismatch only shows up when the first request hits the server (for
+    # example an RCAR protocol version mismatch between the image and the
+    # client rejects every POST /kbs/v0/auth with 401), so probe the auth
+    # endpoint directly.
+    local probe_url
+    probe_url=$(__trusteeKbsProbeUrl "${config_file}")
+    if ! __trusteeKbsWaitReady "${probe_url}" \
+        "podman ps --filter name=${container_name} --filter status=running --format '{{.Names}}' | grep -q ${container_name}"; then
         rlLog "=== KBS container log ==="
         podman logs "${container_name}" 2>&1
-        rlDie "KBS failed to start"
+        # do not leave a broken container holding the listening port
+        trusteeStopKbsContainer "${container_name}"
+        rlDie "KBS failed to start (no usable answer on ${probe_url})"
     fi
+    rlLog "KBS container ${container_name} is ready on ${probe_url}"
 }
 
 true <<'=cut'
