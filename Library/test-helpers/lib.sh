@@ -1335,6 +1335,11 @@ insecure_api = true
 
 [attestation_token]
 insecure_key = true
+
+# kbs creates this file at startup, keep it in the working directory so
+# it stays writable on read-only systems (Image Mode /opt)
+[policy_engine]
+policy_path = "${PWD}/policy.rego"
 EOF
     rlLog "Created KBS config ${KBS_CONFIG}"
 

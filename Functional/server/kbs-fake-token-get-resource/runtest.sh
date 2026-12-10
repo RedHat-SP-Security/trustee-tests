@@ -217,6 +217,11 @@ auth_public_key = "${PWD}/keys/admin_public.pem"
 insecure_key = true
 trusted_jwk_sets = ["file://${KBS_REPO_DIR}/trusted_jwk.json"]
 
+# kbs creates this file at startup, keep it in the working directory so
+# it stays writable on read-only systems (Image Mode /opt)
+[policy_engine]
+policy_path = "${PWD}/policy.rego"
+
 [[plugins]]
 name = "resource"
 type = "LocalFs"
