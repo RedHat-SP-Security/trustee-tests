@@ -1553,7 +1553,7 @@ Sends the given file as the body of a POST request to the HTTP API of
 the running KBS server and prints the response body followed by
 the HTTP status code on the last line.
 
-    trusteeKbsPostBody BODY_FILE [CONTENT_ENCODING]
+    trusteeKbsPostBody BODY_FILE [CONTENT_ENCODING] [CONTENT_TYPE]
 
 =over
 
@@ -1565,6 +1565,14 @@ Path of the file sent as the request body.
 
 Optional value of the Content-Encoding request header (for example
 C<br> or C<zstd>). When omitted the body is sent uncompressed.
+
+=item CONTENT_TYPE
+
+Optional value of the Content-Type request header. Tests exercising
+body processing of JSON endpoints must set it to C<application/json>:
+without a JSON content type actix-web extractors such as web::Json
+reject the request with 415 before the payload (and therefore its
+Content-Encoding decompression) is processed at all.
 
 =back
 
@@ -1582,6 +1590,7 @@ layer, which is what tests exercising the API itself need.
 trusteeKbsPostBody() {
     local body_file="$1"
     local encoding="${2:-}"
+    local content_type="${3:-}"
 
     # Fail explicitly when the body is missing: curl would exit with
     # code 26 and print no usable output for the caller to parse.
@@ -1602,6 +1611,9 @@ trusteeKbsPostBody() {
     fi
     if [[ -n "${encoding}" ]]; then
         curl_args+=(-H "Content-Encoding: ${encoding}")
+    fi
+    if [[ -n "${content_type}" ]]; then
+        curl_args+=(-H "Content-Type: ${content_type}")
     fi
 
     curl "${curl_args[@]}" "${scheme}://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"
