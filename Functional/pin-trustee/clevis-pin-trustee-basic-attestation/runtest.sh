@@ -118,7 +118,7 @@ rlJournalStart
         # Real-attestation mode requires actual TEE hardware; fail fast
         # with a clear message instead of failing later on attestation
         if [[ "${ATTESTATION_MODE}" == "real" ]]; then
-            rlRun "ls /dev/sev* /dev/tdx* 2>/dev/null" 0 "TEE device must be present (confidential VM required)"
+            rlRun "ls /dev/sev* /dev/tdx* 2>/dev/null | grep -q ." 0 "TEE device must be present (confidential VM required)"
             rlLog "ATTESTATION_MODE=real: real TEE attester will be used"
         fi
 
@@ -228,7 +228,9 @@ rlJournalStart
         # have been used - the round-trip must have gone through the
         # hardware TEE attester
         if [[ "${ATTESTATION_MODE}" == "real" ]]; then
-            rlAssertNotGrep "Sample Attester" "${TMP_DIR}/encrypt.log" \
+            # Case-insensitive: the assertion must not silently weaken
+            # to a no-op when the fallback message casing drifts.
+            rlAssertNotGrep "Sample Attester" "${TMP_DIR}/encrypt.log" "-i -q" \
                 "real attestation mode: the sample attester fallback was not used"
             if [[ -s "${TMP_DIR}/encrypt.log" ]]; then
                 rlLog "=== clevis encrypt stderr ==="

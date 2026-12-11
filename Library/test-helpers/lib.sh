@@ -1417,16 +1417,19 @@ EOF
         return 1
     fi
 
-    # Wait until the server answers requests. Binding the socket can
-    # take a moment after the process is started, so a fixed sleep is
-    # not reliable on slower machines. Fail fast when the process dies
-    # instead of waiting for the whole probe window.
-    local attempt
-    for attempt in $(seq 1 15); do
+    # Wait until the server answers HTTP requests - a live process alone
+    # does not prove the API is serving. The shared probe helper also
+    # fails fast when the server rejects every request with an RCAR
+    # protocol version mismatch, which the previous plain probe (curl
+    # output discarded) silently accepted as "ready"; see
+    # trusteeStartKbsServer and trusteeStartKbsContainer for the same
+    # pattern.
+    local probe_url
+    probe_url=$(__trusteeKbsProbeUrl "${KBS_CONFIG}")
+    if ! __trusteeKbsWaitReady "${probe_url}" "[[ -d /proc/${KBS_PID} ]]"; then
+        rlLog "=== packaged KBS server log ==="
+        cat "${KBS_LOG}" || true
         if [[ ! -d "/proc/${KBS_PID}" ]]; then
-            rlFail "packaged KBS server process died during startup"
-            rlLog "=== packaged KBS server log ==="
-            cat "${KBS_LOG}" || true
             # Collect the reason the server died: the exit status reveals
             # the killing signal (128+N), kernel and audit messages reveal
             # SELinux denials or crashes that produce no output at all.
@@ -1437,26 +1440,16 @@ EOF
             dmesg 2>/dev/null | tail -15 || true
             rlLog "=== recent SELinux denials ==="
             ausearch -m AVC -ts recent 2>&1 | tail -15 || true
-            trusteeStopPackagedKbs
-            return 1
+            rlFail "packaged KBS server process died during startup"
+        else
+            rlFail "packaged KBS server did not accept requests on ${probe_url} in time"
         fi
-        # --noproxy: the server is local, a configured HTTP proxy would
-        # receive the request bodies instead of the KBS server
-        if curl -s --noproxy '*' -o /dev/null --max-time 2 -X POST --data-binary '' \
-            "http://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"; then
-            rlLog "packaged KBS server started with PID ${KBS_PID}"
-            return 0
-        fi
-        sleep 1
-    done
-
-    rlFail "packaged KBS server did not accept requests within 45 seconds"
-    rlLog "=== packaged KBS server log ==="
-    cat "${KBS_LOG}" || true
-    # Clean up the nonresponsive process so it cannot keep the port
-    # busy for the next test (also clears KBS_PID)
-    trusteeStopPackagedKbs
-    return 1
+        # Clean up the nonresponsive process so it cannot keep the port
+        # busy for the next test (also clears KBS_PID)
+        trusteeStopPackagedKbs
+        return 1
+    fi
+    rlLog "packaged KBS server started with PID ${KBS_PID}"
 }
 
 true <<'=cut'
