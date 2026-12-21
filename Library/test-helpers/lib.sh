@@ -1227,9 +1227,27 @@ __trusteeKbsProbeUrl() {
     local config_file="$1"
     local scheme="http" ip="${SERVER_IP:-127.0.0.1}" port="${SERVER_PORT:-8080}" socket
     if [[ -r "${config_file}" ]]; then
-        socket=$(grep -oE 'sockets *= *\[[^]]*\]' "${config_file}" 2>/dev/null \
-            | grep -oE '[0-9a-fA-F:.]+:[0-9]+' | head -1)
-        [[ -n "${socket}" ]] && { ip="${socket%:*}"; port="${socket##*:}"; }
+        # Flatten newlines first: a caller-supplied config may spread the
+        # sockets array over several lines, which line-oriented tools
+        # cannot match as a single expression. Strip everything up to the
+        # sockets assignment with sed (an array-closing bracket cannot be
+        # matched with grep alone: a bracketed IPv6 entry carries its
+        # own closing bracket inside the array).
+        socket=$(tr '\n' ' ' < "${config_file}" 2>/dev/null \
+            | sed -n 's/.*sockets *= */ /p' \
+            | grep -oE '(\[[0-9a-fA-F:.]+\]|[0-9a-fA-F.]+):[0-9]+' \
+            | head -1)
+        if [[ -n "${socket}" ]]; then
+            if [[ "${socket}" =~ ^(\[.*\]):([0-9]+)$ ]]; then
+                # A bracketed IPv6 socket keeps its brackets: they are
+                # part of the URL syntax, not of the address itself.
+                ip="${BASH_REMATCH[1]}"
+                port="${BASH_REMATCH[2]}"
+            else
+                ip="${socket%:*}"
+                port="${socket##*:}"
+            fi
+        fi
         if grep -qE 'insecure_http *= *false' "${config_file}" 2>/dev/null \
             || grep -qE '^[[:space:]]*private_key *=' "${config_file}" 2>/dev/null; then
             scheme="https"
@@ -1238,28 +1256,82 @@ __trusteeKbsProbeUrl() {
     printf '%s://%s:%s/kbs/v0/auth' "${scheme}" "${ip}" "${port}"
 }
 
-# Probe a started KBS until it answers HTTP requests or the deadline
+# The RCAR protocol version the client generation selected by the
+# compatibility profile speaks, so the readiness probe can carry it in
+# its request. When the profile is not selected yet, derive it the same
+# way trusteeSelectCompatibility does - from the installed
+# guest-components RPM, which is the client the real traffic comes
+# from.
+__trusteeKbsProbeVersion() {
+    local profile="${TRUSTEE_KBS_PROFILE}"
+    if [[ -z "${profile}" ]]; then
+        local guest_version guest_major=0 guest_minor=0
+        guest_version=$(rpm -q --qf '%{VERSION}' trustee-guest-components 2>/dev/null || true)
+        IFS=. read -r guest_major guest_minor _ <<< "${guest_version}"
+        if (( guest_major > 0 || guest_minor >= 22 )); then
+            profile="v022"
+        else
+            profile="legacy"
+        fi
+    fi
+    case "${profile}" in
+        v022) echo "0.4.0" ;;
+        *) echo "0.2.0" ;;
+    esac
+}
+
+# Probe a started KBS until its auth endpoint answers or the deadline
 # passes; fails fast (with the KBS log shown by the caller) when the
 # server rejects every request with an RCAR protocol version mismatch.
 # Returns 0 when the server is ready, 1 otherwise.
-#   __trusteeKbsWaitReady PROBE_URL CHECK_ALIVE_CMD
+#   __trusteeKbsWaitReady PROBE_URL CHECK_ALIVE_CMD [ACCEPT_STATUS]
+#
+# The probe sends a complete RCAR auth request - carrying the protocol
+# version of the client generation and the sample attester, which every
+# KBS flavor the tests start has compiled in - so the request reaches
+# the server-side version validation instead of failing the request
+# format check an empty body would. A KBS of the right generation
+# answers 200 with a Challenge (verified by the nonce member, so an
+# unrelated service that happens to listen on the socket and answers
+# 200 does not pass), or 401 when its attestation backend refuses the
+# request. Both prove the auth route is served and processed. A
+# protocol version mismatch, however, means the server will reject
+# every request - fail fast instead of letting the client hang.
+# Anything else - 404/405 from a server without the RCAR route, 5xx
+# from a server still initializing - keeps polling until the deadline.
+#
+# ACCEPT_STATUS (optional) is an extended regex of HTTP statuses the
+# caller accepts as ready, defaulting to '200|401'. The packaged KBS
+# RPM ships without the coco-as-builtin feature and answers every
+# /kbs/v0/auth with 404 PluginNotFound, so its caller accepts any
+# status and the probe reduces to "the HTTP server answers" there.
 __trusteeKbsWaitReady() {
-    local probe_url="$1" check_alive="$2"
-    local curl_args=(-s --max-time 2 --noproxy '*' -X POST --data-binary '')
+    local probe_url="$1" check_alive="$2" accept_status="${3:-200|401}"
+    local probe_version
+    probe_version=$(__trusteeKbsProbeVersion)
+    local probe_body
+    probe_body=$(printf '{"version":"%s","tee":"sample","extra-params":{}}' "${probe_version}")
+    local curl_args=(-s --max-time 2 --noproxy '*' -X POST \
+        -H 'Content-Type: application/json' --data-binary "${probe_body}" \
+        -w $'\n%{http_code}')
     [[ "${probe_url}" == https:* ]] && curl_args+=(-k)
-    local deadline=$(( $(date +%s) + 15 )) response
+    local deadline=$(( $(date +%s) + 15 )) response status body
     while (( $(date +%s) < deadline )); do
         response=$(curl "${curl_args[@]}" "${probe_url}" 2>/dev/null) && {
-            # any HTTP response means the server is up and processing
-            # requests; an authentication error for an empty attestation
-            # is expected from a healthy server. A protocol version
-            # mismatch, however, means the server will reject every
-            # request - fail fast instead of letting the client hang.
-            if grep -q "Protocol Version Mismatch" <<< "${response:-}"; then
-                rlFail "KBS on ${probe_url} rejects all requests: RCAR protocol version mismatch (KBS image does not match the client generation)"
+            status="${response##*$'\n'}"
+            body="${response%$'\n'*}"
+            if grep -q "Protocol Version Mismatch" <<< "${body:-}"; then
+                rlFail "KBS on ${probe_url} rejects all requests: RCAR protocol version mismatch (client speaks ${probe_version}, KBS image does not match the client generation)"
                 return 1
             fi
-            return 0
+            if [[ "${status}" =~ ^(${accept_status})$ ]]; then
+                # A 200 must carry the Challenge a successful auth
+                # answers with; a bare 200 is some other service and
+                # keeps polling until the deadline.
+                if [[ "${status}" != "200" ]] || grep -q '"nonce"' <<< "${body:-}"; then
+                    return 0
+                fi
+            fi
         }
         # bail out early when the server process/container died
         eval "${check_alive}" || break
@@ -1418,15 +1490,15 @@ EOF
     fi
 
     # Wait until the server answers HTTP requests - a live process alone
-    # does not prove the API is serving. The shared probe helper also
-    # fails fast when the server rejects every request with an RCAR
-    # protocol version mismatch, which the previous plain probe (curl
-    # output discarded) silently accepted as "ready"; see
-    # trusteeStartKbsServer and trusteeStartKbsContainer for the same
-    # pattern.
+    # does not prove the API is serving. The shared probe helper still
+    # fails fast on an RCAR protocol version mismatch; this flavor
+    # cannot serve RCAR at all (no attestation service is configured:
+    # every /kbs/v0/auth answers 404 PluginNotFound), so any HTTP
+    # answer proves the API is serving here - the strict default of the
+    # helper would reject the flavor's own steady state.
     local probe_url
     probe_url=$(__trusteeKbsProbeUrl "${KBS_CONFIG}")
-    if ! __trusteeKbsWaitReady "${probe_url}" "[[ -d /proc/${KBS_PID} ]]"; then
+    if ! __trusteeKbsWaitReady "${probe_url}" "[[ -d /proc/${KBS_PID} ]]" '[0-9]{3}'; then
         rlLog "=== packaged KBS server log ==="
         cat "${KBS_LOG}" || true
         if [[ ! -d "/proc/${KBS_PID}" ]]; then
