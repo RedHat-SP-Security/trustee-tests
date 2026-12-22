@@ -2,8 +2,7 @@ summary: Plan with basic kbs test
 
 discover:
   how: fmf
-  test: 
-   - /Functional/pin-trustee/clevis-pin-trustee-basic-attestation
+  test: []
 
 execute:
   how: tmt

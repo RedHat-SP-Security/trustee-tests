@@ -1,5 +1,4 @@
-summary:
-  Test clevis-pin-trustee with KBS and real TEE attestation
+summary: clevis-pin-trustee with real TEE attestation (confidential VM only)
 
 description: |
   Tests clevis encrypt/decrypt round-trip with:
@@ -11,17 +10,12 @@ description: |
     without depending on TEE reference values
 
   Requires a confidential VM; the test fails fast when no TEE device
-  is present. The mock-attestation variant of the same test (sample
-  attester fallback on non-TEE hardware) runs in the regular tier
-  plans on plain VMs.
+  is present.
 
 adjust:
   - enabled: false
     when: distro < rhel-10.2
     because: clevis-pin-trustee was introduced in RHEL 10.2
-
-environment:
-  ATTESTATION_MODE: real
 
 provision:
   hardware:

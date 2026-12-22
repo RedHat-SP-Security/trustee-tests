@@ -27,12 +27,18 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 . /usr/share/beakerlib/beakerlib.sh || exit 1
 
-# Minimal functional test for clevis-pin-trustee.
+# Functional test for clevis-pin-trustee using real TEE attestation.
 #
 # Tests the clevis encrypt/decrypt round-trip against a KBS server
-# using mock attestation. On non-TEE hardware, trustee-attester
-# auto-falls back to the sample attester. KBS with allow_all.rego
-# policy accepts sample attestation evidence.
+# with real attestation: trustee-attester uses the hardware TEE
+# attester (AMD SEV-SNP / Intel TDX) of the confidential VM the test
+# runs on, and the test fails when the sample-attester fallback is
+# used instead. allow_all.rego policies keep the pin/protocol flow
+# deterministic without depending on TEE reference values.
+#
+# The test requires a confidential VM (a TEE device must be present)
+# and runs via /Plans/clevis-pin-trustee; it is not part of the
+# plain-VM plans.
 #
 # KBS runs in a container because the RPM-packaged binary
 # (trustee-kbs) is compiled without the coco-as-builtin feature.
@@ -63,19 +69,6 @@
 
 # Should be set in main.fmf
 HTTP_MODE="${HTTP_MODE:-http}"
-
-# Attestation mode:
-#   mock (default) - the sample attester fallback is used on non-TEE
-#     hardware with allow_all policies; runs on plain VMs (tier plans)
-#   real - requires a confidential VM: trustee-attester must use the
-#     real TEE attester (AMD SEV-SNP / Intel TDX); the test fails fast
-#     without TEE hardware and asserts the sample fallback did not run
-#     (set by /Plans/clevis-pin-trustee)
-ATTESTATION_MODE="${ATTESTATION_MODE:-mock}"
-if [[ "${ATTESTATION_MODE}" != "mock" && "${ATTESTATION_MODE}" != "real" ]]; then
-    echo "Invalid ATTESTATION_MODE '${ATTESTATION_MODE}', must be 'mock' or 'real'" >&2
-    exit 1
-fi
 
 # Test key in the format clevis-pin-trustee expects.
 TEST_KEY_JSON='{"key_type":"oct","key":"2b442dd5db4478367729ef8bbf2e7480"}'
@@ -115,12 +108,11 @@ rlJournalStart
         rlRun "which trustee-attester" 0 "trustee-attester must be available"
         rlRun "which podman" 0 "podman must be available"
 
-        # Real-attestation mode requires actual TEE hardware; fail fast
-        # with a clear message instead of failing later on attestation
-        if [[ "${ATTESTATION_MODE}" == "real" ]]; then
-            rlRun "ls /dev/sev* /dev/tdx* 2>/dev/null | grep -q ." 0 "TEE device must be present (confidential VM required)"
-            rlLog "ATTESTATION_MODE=real: real TEE attester will be used"
-        fi
+        # The test uses real TEE attestation and requires TEE hardware;
+        # fail fast with a clear message instead of failing later on
+        # attestation
+        rlRun "ls /dev/sev* /dev/tdx* 2>/dev/null | grep -q ." 0 "TEE device must be present (confidential VM required)"
+        rlLog "Real TEE attestation will be used"
 
         # Set up HTTPS if needed
         if [[ "$HTTP_MODE" == "https" ]]; then
@@ -179,30 +171,25 @@ rlJournalStart
         rlAssertExists "${RESOURCE_FILE}" "Test key resource file"
 
         # ---- Start KBS in container ----
-        # The RPM binary (trustee-kbs) lacks the coco-as-builtin feature,
-        # so RCAR attestation (POST /kbs/v0/auth) fails with PluginNotFound.
-        # The container image is built with coco-as-builtin support.
         trusteeStartKbsContainer "${KBS_CONTAINER}" "${KBS_IMAGE}"
     rlPhaseEnd
 
-    if [[ "${ATTESTATION_MODE}" == "real" ]]; then
-        # Log the TEE environment and run a direct attestation attempt so
-        # that a real-attestation failure can be told apart from a
-        # clevis-pin-trustee problem.
-        rlPhaseStartTest "Log TEE environment and direct attestation"
-            rlLog "=== TEE devices ==="
-            ls -la /dev/sev* /dev/tdx* 2>&1 | while read -r line; do rlLog "$line"; done
-            rlLog "=== TEE-related kernel modules ==="
-            lsmod | grep -iE 'sev|tdx|kvm' | while read -r line; do rlLog "$line"; done
-            rlLog "=== dmesg TEE/confidential entries ==="
-            dmesg 2>/dev/null | grep -iE 'sev|tdx|confidential' | tail -10 | while read -r line; do rlLog "$line"; done
-            rlLog "=== trustee-attester version ==="
-            trustee-attester --version 2>&1 | while read -r line; do rlLog "$line"; done
-            rlLog "=== Direct attestation attempt (diagnostics) ==="
-            rlRun "trustee-attester --url '${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}' ${HTTPS_CERTS} \
-                get-resource --path '${TEST_KEY_URI}'" 0-255 "Direct get-resource via trustee-attester"
-        rlPhaseEnd
-    fi
+    # Log the TEE environment and run a direct attestation attempt so
+    # that a real-attestation failure can be told apart from a
+    # clevis-pin-trustee problem.
+    rlPhaseStartTest "Log TEE environment and direct attestation"
+        rlLog "=== TEE devices ==="
+        ls -la /dev/sev* /dev/tdx* 2>&1 | while read -r line; do rlLog "$line"; done
+        rlLog "=== TEE-related kernel modules ==="
+        lsmod | grep -iE 'sev|tdx|kvm' | while read -r line; do rlLog "$line"; done
+        rlLog "=== dmesg TEE/confidential entries ==="
+        dmesg 2>/dev/null | grep -iE 'sev|tdx|confidential' | tail -10 | while read -r line; do rlLog "$line"; done
+        rlLog "=== trustee-attester version ==="
+        trustee-attester --version 2>&1 | while read -r line; do rlLog "$line"; done
+        rlLog "=== Direct attestation attempt (diagnostics) ==="
+        rlRun "trustee-attester --url '${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}' ${HTTPS_CERTS} \
+            get-resource --path '${TEST_KEY_URI}'" 0-255 "Direct get-resource via trustee-attester"
+    rlPhaseEnd
 
     # ==================================================================
     #   TEST 1: clevis encrypt + decrypt round-trip
@@ -224,18 +211,13 @@ rlJournalStart
         # Encrypt
         rlRun 'echo -n "${TEST_PLAINTEXT}" | clevis encrypt trustee "${CLEVIS_CONFIG}" > "${TMP_DIR}/encrypted.jwe" 2> "${TMP_DIR}/encrypt.log"' 0 "clevis encrypt trustee"
 
-        # In real-attestation mode the sample-attester fallback must not
-        # have been used - the round-trip must have gone through the
-        # hardware TEE attester
-        if [[ "${ATTESTATION_MODE}" == "real" ]]; then
-            # Case-insensitive: the assertion must not silently weaken
-            # to a no-op when the fallback message casing drifts.
-            rlAssertNotGrep "Sample Attester" "${TMP_DIR}/encrypt.log" "-i -q" \
-                "real attestation mode: the sample attester fallback was not used"
-            if [[ -s "${TMP_DIR}/encrypt.log" ]]; then
-                rlLog "=== clevis encrypt stderr ==="
-                rlLog "$(cat "${TMP_DIR}/encrypt.log")"
-            fi
+        # The sample-attester fallback must not have been used - the
+        # round-trip must have gone through the hardware TEE attester
+        rlAssertNotGrep "Sample Attester" "${TMP_DIR}/encrypt.log" \
+            "the sample attester fallback was not used"
+        if [[ -s "${TMP_DIR}/encrypt.log" ]]; then
+            rlLog "=== clevis encrypt stderr ==="
+            rlLog "$(cat "${TMP_DIR}/encrypt.log")"
         fi
 
         # Decrypt

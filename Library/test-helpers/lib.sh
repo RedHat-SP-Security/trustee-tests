@@ -1219,10 +1219,21 @@ The function will rlDie if the container fails to start.
 
 =cut
 
-# Derive the readiness-probe URL for a KBS config file: read the listen
-# socket and the HTTP scheme from the config, falling back to the library
-# globals. Used by the KBS start helpers so the probe always targets the
-# endpoint the server was actually configured with.
+true <<'=cut'
+=pod
+
+=head2 __trusteeKbsProbeUrl
+
+Prints the readiness-probe URL for a KBS config file: the listen socket
+and the HTTP scheme come from the config (multiline C<sockets> arrays and
+bracketed IPv6 sockets are supported), falling back to the library
+globals. Used by the KBS start helpers so the probe always targets the
+endpoint the server was actually configured with.
+
+    __trusteeKbsProbeUrl CONFIG_FILE
+
+=cut
+
 __trusteeKbsProbeUrl() {
     local config_file="$1"
     local scheme="http" ip="${SERVER_IP:-127.0.0.1}" port="${SERVER_PORT:-8080}" socket
@@ -1256,12 +1267,21 @@ __trusteeKbsProbeUrl() {
     printf '%s://%s:%s/kbs/v0/auth' "${scheme}" "${ip}" "${port}"
 }
 
-# The RCAR protocol version the client generation selected by the
-# compatibility profile speaks, so the readiness probe can carry it in
-# its request. When the profile is not selected yet, derive it the same
-# way trusteeSelectCompatibility does - from the installed
-# guest-components RPM, which is the client the real traffic comes
-# from.
+true <<'=cut'
+=pod
+
+=head2 __trusteeKbsProbeVersion
+
+Prints the RCAR protocol version of the client generation selected by
+the compatibility profile, so the readiness probe can carry it in its
+request. When the profile is not selected yet, it is derived from the
+installed guest-components RPM the same way
+L<trusteeSelectCompatibility> derives it.
+
+    __trusteeKbsProbeVersion
+
+=cut
+
 __trusteeKbsProbeVersion() {
     local profile="${TRUSTEE_KBS_PROFILE}"
     if [[ -z "${profile}" ]]; then
@@ -1280,31 +1300,29 @@ __trusteeKbsProbeVersion() {
     esac
 }
 
-# Probe a started KBS until its auth endpoint answers or the deadline
-# passes; fails fast (with the KBS log shown by the caller) when the
-# server rejects every request with an RCAR protocol version mismatch.
-# Returns 0 when the server is ready, 1 otherwise.
-#   __trusteeKbsWaitReady PROBE_URL CHECK_ALIVE_CMD [ACCEPT_STATUS]
-#
-# The probe sends a complete RCAR auth request - carrying the protocol
-# version of the client generation and the sample attester, which every
-# KBS flavor the tests start has compiled in - so the request reaches
-# the server-side version validation instead of failing the request
-# format check an empty body would. A KBS of the right generation
-# answers 200 with a Challenge (verified by the nonce member, so an
-# unrelated service that happens to listen on the socket and answers
-# 200 does not pass), or 401 when its attestation backend refuses the
-# request. Both prove the auth route is served and processed. A
-# protocol version mismatch, however, means the server will reject
-# every request - fail fast instead of letting the client hang.
-# Anything else - 404/405 from a server without the RCAR route, 5xx
-# from a server still initializing - keeps polling until the deadline.
-#
-# ACCEPT_STATUS (optional) is an extended regex of HTTP statuses the
-# caller accepts as ready, defaulting to '200|401'. The packaged KBS
-# RPM ships without the coco-as-builtin feature and answers every
-# /kbs/v0/auth with 404 PluginNotFound, so its caller accepts any
-# status and the probe reduces to "the HTTP server answers" there.
+true <<'=cut'
+=pod
+
+=head2 __trusteeKbsWaitReady
+
+Probes a started KBS with a complete RCAR auth request until it answers
+or a 15-second deadline passes; returns 0 when the server is ready, 1
+otherwise. Ready means an accepted status whose 200 body carries a
+Challenge nonce - anything else (a missing RCAR route, a server still
+initializing, an unrelated listener) keeps polling until the deadline.
+An RCAR protocol version mismatch fails fast with rlFail; the caller
+shows the KBS log when the probe fails.
+
+    __trusteeKbsWaitReady PROBE_URL CHECK_ALIVE_CMD [ACCEPT_STATUS]
+
+ACCEPT_STATUS is an extended regex of HTTP statuses accepted as ready,
+defaulting to C<200|401>. The packaged KBS RPM has no attestation
+service and answers every auth probe with 404 PluginNotFound, so its
+caller passes a lax pattern and the probe reduces to "the HTTP server
+answers" there.
+
+=cut
+
 __trusteeKbsWaitReady() {
     local probe_url="$1" check_alive="$2" accept_status="${3:-200|401}"
     local probe_version
