@@ -1,0 +1,45 @@
+description: |
+    Functional test for clevis-pin-trustee on plain VMs: the full
+    clevis encrypt/decrypt round-trip using KBS with the sample
+    attester (trustee-attester auto-falls back to it on non-TEE
+    hardware; allow_all policies accept the sample evidence).
+
+    Flow:
+      clevis encrypt trustee -> trustee-attester (sample attester)
+        -> KBS RCAR attestation (allow_all policy) -> fetch key -> JWE encrypt
+      clevis decrypt -> trustee-attester -> KBS -> fetch key -> JWE decrypt
+
+    KBS runs in a container (ghcr.io/confidential-containers/staged-images/kbs)
+    because the RPM binary lacks the coco-as-builtin feature needed for RCAR.
+    Runs on plain VMs; the real-TEE variant is
+    clevis-pin-trustee-basic-attestation via /Plans/clevis-pin-trustee.
+contact: Adam Prikryl <aprikryl@redhat.com>
+component:
+  - clevis-pin-trustee
+test: ./runtest.sh
+framework: beakerlib
+tag:
+  - CI-Tier-1
+  - Tier1
+tier: '1'
+require:
+  - clevis
+  - clevis-pin-trustee
+  - trustee-guest-components
+  - podman
+  - jq
+  - openssl
+duration: 5m
+enabled: true
+/http:
+    environment:
+        HTTP_MODE: http
+    id: 84862c19-a604-473c-aeb6-3e0445c86bec
+/https:
+    environment:
+        HTTP_MODE: https
+    id: ecd83bd9-1c3b-4c84-8b6a-552f44e9f76a
+adjust+:
+  - enabled: false
+    when: arch != x86_64
+    continue: false
