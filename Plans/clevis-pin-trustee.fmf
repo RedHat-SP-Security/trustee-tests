@@ -1,13 +1,16 @@
-summary:
-  Test clevis-pin-trustee with KBS and mock attestation
+summary: clevis-pin-trustee with real TEE attestation (confidential VM only)
 
 description: |
   Tests clevis encrypt/decrypt round-trip with:
-  - KBS in container (coco-as-builtin, insecure_key, allow_all.rego)
-  - Sample attester fallback on non-TEE hardware
-  - allow_all.rego policy to accept sample attestation evidence
+  - KBS in container (coco-as-builtin, allow_all.rego policies)
+  - Real TEE attestation on a confidential VM: trustee-attester
+    auto-detects the hardware TEE (AMD SEV-SNP or Intel TDX) and uses
+    the real attester instead of falling back to the sample one
+  - allow_all.rego policies so the pin/protocol flow is exercised
+    without depending on TEE reference values
 
-  Does not require a confidential VM or real TEE hardware.
+  Requires a confidential VM; the test fails fast when no TEE device
+  is present.
 
 adjust:
   - enabled: false

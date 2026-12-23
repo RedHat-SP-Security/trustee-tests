@@ -1107,9 +1107,17 @@ trusteeStartKbsServer() {
     # Capture the PID of the last background command.
     # KBS_PID is intentionally global so it can be used by other functions.
     KBS_PID=$!
-    # Give the server a moment to start up.
-    rlRun "sleep 4" 0 "Wait for KBS to initialize"
-    rlAssertExists "/proc/${KBS_PID}" "KBS server process (PID ${KBS_PID}) should be running"
+    # Wait until the server answers HTTP requests - a live process alone
+    # does not prove the API is serving (see trusteeStartKbsContainer).
+    local probe_url
+    probe_url=$(__trusteeKbsProbeUrl "${config_file}")
+    if ! __trusteeKbsWaitReady "${probe_url}" "[[ -d /proc/${KBS_PID} ]]"; then
+        rlLog "=== KBS server log ==="
+        cat "${log_file}" || true
+        # do not leave a broken server holding the listening port
+        kill "${KBS_PID}" 2>/dev/null || true
+        rlDie "KBS server failed to start (no usable answer on ${probe_url})"
+    fi
     rlLog "KBS server started successfully with PID ${KBS_PID}."
 }
 
@@ -1211,6 +1219,145 @@ The function will rlDie if the container fails to start.
 
 =cut
 
+true <<'=cut'
+=pod
+
+=head2 __trusteeKbsProbeUrl
+
+Prints the readiness-probe URL for a KBS config file: the listen socket
+and the HTTP scheme come from the config (multiline C<sockets> arrays and
+bracketed IPv6 sockets are supported), falling back to the library
+globals. Used by the KBS start helpers so the probe always targets the
+endpoint the server was actually configured with.
+
+    __trusteeKbsProbeUrl CONFIG_FILE
+
+=cut
+
+__trusteeKbsProbeUrl() {
+    local config_file="$1"
+    local scheme="http" ip="${SERVER_IP:-127.0.0.1}" port="${SERVER_PORT:-8080}" socket
+    if [[ -r "${config_file}" ]]; then
+        # Flatten newlines first: a caller-supplied config may spread the
+        # sockets array over several lines, which line-oriented tools
+        # cannot match as a single expression. Strip everything up to the
+        # sockets assignment with sed (an array-closing bracket cannot be
+        # matched with grep alone: a bracketed IPv6 entry carries its
+        # own closing bracket inside the array).
+        socket=$(tr '\n' ' ' < "${config_file}" 2>/dev/null \
+            | sed -n 's/.*sockets *= */ /p' \
+            | grep -oE '(\[[0-9a-fA-F:.]+\]|[0-9a-fA-F.]+):[0-9]+' \
+            | head -1)
+        if [[ -n "${socket}" ]]; then
+            if [[ "${socket}" =~ ^(\[.*\]):([0-9]+)$ ]]; then
+                # A bracketed IPv6 socket keeps its brackets: they are
+                # part of the URL syntax, not of the address itself.
+                ip="${BASH_REMATCH[1]}"
+                port="${BASH_REMATCH[2]}"
+            else
+                ip="${socket%:*}"
+                port="${socket##*:}"
+            fi
+        fi
+        if grep -qE 'insecure_http *= *false' "${config_file}" 2>/dev/null \
+            || grep -qE '^[[:space:]]*private_key *=' "${config_file}" 2>/dev/null; then
+            scheme="https"
+        fi
+    fi
+    printf '%s://%s:%s/kbs/v0/auth' "${scheme}" "${ip}" "${port}"
+}
+
+true <<'=cut'
+=pod
+
+=head2 __trusteeKbsProbeVersion
+
+Prints the RCAR protocol version of the client generation selected by
+the compatibility profile, so the readiness probe can carry it in its
+request. When the profile is not selected yet, it is derived from the
+installed guest-components RPM the same way
+L<trusteeSelectCompatibility> derives it.
+
+    __trusteeKbsProbeVersion
+
+=cut
+
+__trusteeKbsProbeVersion() {
+    local profile="${TRUSTEE_KBS_PROFILE}"
+    if [[ -z "${profile}" ]]; then
+        local guest_version guest_major=0 guest_minor=0
+        guest_version=$(rpm -q --qf '%{VERSION}' trustee-guest-components 2>/dev/null || true)
+        IFS=. read -r guest_major guest_minor _ <<< "${guest_version}"
+        if (( guest_major > 0 || guest_minor >= 22 )); then
+            profile="v022"
+        else
+            profile="legacy"
+        fi
+    fi
+    case "${profile}" in
+        v022) echo "0.4.0" ;;
+        *) echo "0.2.0" ;;
+    esac
+}
+
+true <<'=cut'
+=pod
+
+=head2 __trusteeKbsWaitReady
+
+Probes a started KBS with a complete RCAR auth request until it answers
+or a 15-second deadline passes; returns 0 when the server is ready, 1
+otherwise. Ready means an accepted status whose 200 body carries a
+Challenge nonce - anything else (a missing RCAR route, a server still
+initializing, an unrelated listener) keeps polling until the deadline.
+An RCAR protocol version mismatch fails fast with rlFail; the caller
+shows the KBS log when the probe fails.
+
+    __trusteeKbsWaitReady PROBE_URL CHECK_ALIVE_CMD [ACCEPT_STATUS]
+
+ACCEPT_STATUS is an extended regex of HTTP statuses accepted as ready,
+defaulting to C<200|401>. The packaged KBS RPM has no attestation
+service and answers every auth probe with 404 PluginNotFound, so its
+caller passes a lax pattern and the probe reduces to "the HTTP server
+answers" there.
+
+=cut
+
+__trusteeKbsWaitReady() {
+    local probe_url="$1" check_alive="$2" accept_status="${3:-200|401}"
+    local probe_version
+    probe_version=$(__trusteeKbsProbeVersion)
+    local probe_body
+    probe_body=$(printf '{"version":"%s","tee":"sample","extra-params":{}}' "${probe_version}")
+    local curl_args=(-s --max-time 2 --noproxy '*' -X POST \
+        -H 'Content-Type: application/json' --data-binary "${probe_body}" \
+        -w $'\n%{http_code}')
+    [[ "${probe_url}" == https:* ]] && curl_args+=(-k)
+    local deadline=$(( $(date +%s) + 15 )) response status body
+    while (( $(date +%s) < deadline )); do
+        response=$(curl "${curl_args[@]}" "${probe_url}" 2>/dev/null) && {
+            status="${response##*$'\n'}"
+            body="${response%$'\n'*}"
+            if grep -q "Protocol Version Mismatch" <<< "${body:-}"; then
+                rlFail "KBS on ${probe_url} rejects all requests: RCAR protocol version mismatch (client speaks ${probe_version}, KBS image does not match the client generation)"
+                return 1
+            fi
+            if [[ "${status}" =~ ^(${accept_status})$ ]]; then
+                # A 200 must carry the Challenge a successful auth
+                # answers with; a bare 200 is some other service and
+                # keeps polling until the deadline.
+                if [[ "${status}" != "200" ]] || grep -q '"nonce"' <<< "${body:-}"; then
+                    return 0
+                fi
+            fi
+        }
+        # bail out early when the server process/container died
+        eval "${check_alive}" || break
+        sleep 1
+    done
+    return 1
+}
+
 trusteeStartKbsContainer() {
     trusteeSelectCompatibility
 
@@ -1250,15 +1397,23 @@ trusteeStartKbsContainer() {
         /usr/local/bin/kbs --config-file ${config_file}" \
         0 "Start KBS container"
 
-    rlRun "sleep 4" 0 "Wait for KBS to initialize"
-
-    # Verify the container is running
-    if ! podman ps --filter "name=${container_name}" --filter "status=running" --format '{{.Names}}' | grep -q "${container_name}"; then
-        rlFail "KBS container is not running"
+    # Wait until the KBS HTTP API answers requests. A running container
+    # alone does not prove the API is serving: a protocol or config
+    # mismatch only shows up when the first request hits the server (for
+    # example an RCAR protocol version mismatch between the image and the
+    # client rejects every POST /kbs/v0/auth with 401), so probe the auth
+    # endpoint directly.
+    local probe_url
+    probe_url=$(__trusteeKbsProbeUrl "${config_file}")
+    if ! __trusteeKbsWaitReady "${probe_url}" \
+        "podman ps --filter name=${container_name} --filter status=running --format '{{.Names}}' | grep -q ${container_name}"; then
         rlLog "=== KBS container log ==="
         podman logs "${container_name}" 2>&1
-        rlDie "KBS failed to start"
+        # do not leave a broken container holding the listening port
+        trusteeStopKbsContainer "${container_name}"
+        rlDie "KBS failed to start (no usable answer on ${probe_url})"
     fi
+    rlLog "KBS container ${container_name} is ready on ${probe_url}"
 }
 
 true <<'=cut'
@@ -1352,16 +1507,19 @@ EOF
         return 1
     fi
 
-    # Wait until the server answers requests. Binding the socket can
-    # take a moment after the process is started, so a fixed sleep is
-    # not reliable on slower machines. Fail fast when the process dies
-    # instead of waiting for the whole probe window.
-    local attempt
-    for attempt in $(seq 1 15); do
+    # Wait until the server answers HTTP requests - a live process alone
+    # does not prove the API is serving. The shared probe helper still
+    # fails fast on an RCAR protocol version mismatch; this flavor
+    # cannot serve RCAR at all (no attestation service is configured:
+    # every /kbs/v0/auth answers 404 PluginNotFound), so any HTTP
+    # answer proves the API is serving here - the strict default of the
+    # helper would reject the flavor's own steady state.
+    local probe_url
+    probe_url=$(__trusteeKbsProbeUrl "${KBS_CONFIG}")
+    if ! __trusteeKbsWaitReady "${probe_url}" "[[ -d /proc/${KBS_PID} ]]" '[0-9]{3}'; then
+        rlLog "=== packaged KBS server log ==="
+        cat "${KBS_LOG}" || true
         if [[ ! -d "/proc/${KBS_PID}" ]]; then
-            rlFail "packaged KBS server process died during startup"
-            rlLog "=== packaged KBS server log ==="
-            cat "${KBS_LOG}" || true
             # Collect the reason the server died: the exit status reveals
             # the killing signal (128+N), kernel and audit messages reveal
             # SELinux denials or crashes that produce no output at all.
@@ -1372,26 +1530,16 @@ EOF
             dmesg 2>/dev/null | tail -15 || true
             rlLog "=== recent SELinux denials ==="
             ausearch -m AVC -ts recent 2>&1 | tail -15 || true
-            trusteeStopPackagedKbs
-            return 1
+            rlFail "packaged KBS server process died during startup"
+        else
+            rlFail "packaged KBS server did not accept requests on ${probe_url} in time"
         fi
-        # --noproxy: the server is local, a configured HTTP proxy would
-        # receive the request bodies instead of the KBS server
-        if curl -s --noproxy '*' -o /dev/null --max-time 2 -X POST --data-binary '' \
-            "http://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"; then
-            rlLog "packaged KBS server started with PID ${KBS_PID}"
-            return 0
-        fi
-        sleep 1
-    done
-
-    rlFail "packaged KBS server did not accept requests within 45 seconds"
-    rlLog "=== packaged KBS server log ==="
-    cat "${KBS_LOG}" || true
-    # Clean up the nonresponsive process so it cannot keep the port
-    # busy for the next test (also clears KBS_PID)
-    trusteeStopPackagedKbs
-    return 1
+        # Clean up the nonresponsive process so it cannot keep the port
+        # busy for the next test (also clears KBS_PID)
+        trusteeStopPackagedKbs
+        return 1
+    fi
+    rlLog "packaged KBS server started with PID ${KBS_PID}"
 }
 
 true <<'=cut'
@@ -1488,7 +1636,7 @@ Sends the given file as the body of a POST request to the HTTP API of
 the running KBS server and prints the response body followed by
 the HTTP status code on the last line.
 
-    trusteeKbsPostBody BODY_FILE [CONTENT_ENCODING]
+    trusteeKbsPostBody BODY_FILE [CONTENT_ENCODING] [CONTENT_TYPE]
 
 =over
 
@@ -1500,6 +1648,14 @@ Path of the file sent as the request body.
 
 Optional value of the Content-Encoding request header (for example
 C<br> or C<zstd>). When omitted the body is sent uncompressed.
+
+=item CONTENT_TYPE
+
+Optional value of the Content-Type request header. Tests exercising
+body processing of JSON endpoints must set it to C<application/json>:
+without a JSON content type actix-web extractors such as web::Json
+reject the request with 415 before the payload (and therefore its
+Content-Encoding decompression) is processed at all.
 
 =back
 
@@ -1517,6 +1673,7 @@ layer, which is what tests exercising the API itself need.
 trusteeKbsPostBody() {
     local body_file="$1"
     local encoding="${2:-}"
+    local content_type="${3:-}"
 
     # Fail explicitly when the body is missing: curl would exit with
     # code 26 and print no usable output for the caller to parse.
@@ -1537,6 +1694,9 @@ trusteeKbsPostBody() {
     fi
     if [[ -n "${encoding}" ]]; then
         curl_args+=(-H "Content-Encoding: ${encoding}")
+    fi
+    if [[ -n "${content_type}" ]]; then
+        curl_args+=(-H "Content-Type: ${content_type}")
     fi
 
     curl "${curl_args[@]}" "${scheme}://${SERVER_IP}:${SERVER_PORT}/kbs/v0/auth"
