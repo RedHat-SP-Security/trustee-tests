@@ -33,6 +33,10 @@ TEST_KEY_JSON='{"key_type":"oct","key":"2b442dd5db4478367729ef8bbf2e7480"}'
 TEST_KEY_PATH="default/keys/clevis-test-key"
 TEST_PLAINTEXT="Hello from clevis-pin-trustee minimal test"
 
+# Second key, stored in the repository but denied by the restrictive
+# resource policy in the "Restrictive policy" phase.
+RESTRICTED_KEY_JSON='{"key_type":"oct","key":"9a3f7c1e5b824d6f0a1e3c5b7d9f2a4c"}'
+RESTRICTED_KEY_PATH="default/keys/restricted-key"
 KBS_IMAGE="${KBS_IMAGE:-${TRUSTEE_GUEST_COMPONENTS_KBS_IMAGE:-}}"
 KBS_CONTAINER="kbs-clevis-test"
 
@@ -53,6 +57,14 @@ rlJournalStart
             trusteeGenerateHTTPCerts
         fi
 
+        # PEM certificate CONTENT for the pin configs; computed once
+        # here because both test phases build a clevis config.
+        if [[ "$HTTP_MODE" == "https" ]]; then
+            CERT_VALUE=$(awk '{printf "%s\\n", $0}' "${PWD}/HttpsCerts/host.crt")
+        else
+            CERT_VALUE=""
+        fi
+
         trusteeGenerateAdminKeys
         trusteeGenerateTeeKey
         trusteeCreateKbsConfig "${HTTP_MODE}"
@@ -61,6 +73,7 @@ rlJournalStart
         trusteeRequireKbsImage "${KBS_IMAGE}"
 
         TEST_KEY_URI=$(trusteeResourceUri "${TEST_KEY_PATH}")
+        RESTRICTED_KEY_URI=$(trusteeResourceUri "${RESTRICTED_KEY_PATH}")
         rlLog "Resource URI for this profile: ${TEST_KEY_URI}"
 
         rlRun "mkdir -p '${TRUSTEE_KBS_POLICY_DIR}' '${TRUSTEE_KBS_AS_WORK_DIR}/opa'" 0 "Create KBS policy directories"
@@ -77,6 +90,11 @@ rlJournalStart
         rlRun "mkdir -p '$(dirname "${RESOURCE_FILE}")'" 0 "Create resource directory"
         rlRun "echo -n '${TEST_KEY_JSON}' > '${RESOURCE_FILE}'" 0 "Write test key resource"
         rlAssertExists "${RESOURCE_FILE}" "Test key resource file"
+
+        RESTRICTED_FILE=$(trusteeResourceFile "${RESTRICTED_KEY_PATH}")
+        rlRun "mkdir -p '$(dirname "${RESTRICTED_FILE}")'" 0 "Create restricted resource directory"
+        rlRun "echo -n '${RESTRICTED_KEY_JSON}' > '${RESTRICTED_FILE}'" 0 "Write restricted key resource"
+        rlAssertExists "${RESTRICTED_FILE}" "Restricted key resource file"
 
         trusteeStartKbsContainer "${KBS_CONTAINER}" "${KBS_IMAGE}"
     rlPhaseEnd
@@ -106,12 +124,6 @@ rlJournalStart
     #   TEST 1: clevis encrypt + decrypt round-trip
     # ==================================================================
     rlPhaseStartTest "clevis encrypt/decrypt round-trip with trustee pin"
-        if [[ "$HTTP_MODE" == "https" ]]; then
-            CERT_VALUE=$(awk '{printf "%s\\n", $0}' "${PWD}/HttpsCerts/host.crt")
-        else
-            CERT_VALUE=""
-        fi
-
         CLEVIS_CONFIG="{\"servers\":[{\"url\":\"${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}\",\"cert\":\"${CERT_VALUE}\"}],\"path\":\"${TEST_KEY_URI}\"}"
         rlLog "Clevis trustee config: ${CLEVIS_CONFIG}"
 
@@ -129,7 +141,43 @@ rlJournalStart
     rlPhaseEnd
 
     # ==================================================================
-    #   TEST 2: clevis decrypt must fail when KBS is unreachable
+    #   TEST 2: restrictive resource policy
+    # ==================================================================
+    rlPhaseStartTest "Restrictive policy allows only the authorized key"
+        # Both KBS generations re-evaluate the resource policy for every
+        # resource request (the legacy OPA engine and the v022 kvstorage
+        # policy store alike), so overwriting the policy file takes
+        # effect immediately - no container restart needed.
+        # No upstream sample policy discriminates per resource path
+        # (allow_all/deny_all are all-or-nothing), so the restrictive
+        # policy is test-local.
+        rlRun "printf '%s\n' 'package policy' '' 'default allow = false' '' 'allow {' '    endswith(data[\"resource-path\"], \"${TEST_KEY_PATH}\")' '}' > '${TRUSTEE_KBS_RESOURCE_POLICY_FILE}'" \
+            0 "Write restrictive resource policy"
+
+        # The authorized key keeps working under the restrictive policy
+        CLEVIS_CONFIG_ALLOWED="{\"servers\":[{\"url\":\"${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}\",\"cert\":\"${CERT_VALUE}\"}],\"path\":\"${TEST_KEY_URI}\"}"
+        rlRun 'echo -n "${TEST_PLAINTEXT}" | clevis encrypt trustee "${CLEVIS_CONFIG_ALLOWED}" > "${TMP_DIR}/encrypted_allowed.jwe" 2> "${TMP_DIR}/encrypt_allowed.log"' \
+            0 "clevis encrypt with allowed key succeeds"
+        rlRun 'clevis decrypt < "${TMP_DIR}/encrypted_allowed.jwe" > "${TMP_DIR}/decrypted_allowed.txt" 2> "${TMP_DIR}/decrypt_allowed.log"' \
+            0 "clevis decrypt with allowed key succeeds"
+        DECRYPTED_ALLOWED=$(<"${TMP_DIR}/decrypted_allowed.txt")
+        rlAssertEquals "Decrypted plaintext matches original (restrictive policy)" \
+            "${DECRYPTED_ALLOWED}" "${TEST_PLAINTEXT}"
+
+        # The restricted key is denied: the resource fetch fails the
+        # policy check, so clevis encrypt must fail and write no blob
+        CLEVIS_CONFIG_RESTRICTED="{\"servers\":[{\"url\":\"${HTTP_MODE}://${SERVER_CN}:${SERVER_PORT}\",\"cert\":\"${CERT_VALUE}\"}],\"path\":\"${RESTRICTED_KEY_URI}\"}"
+        rlRun 'echo -n "${TEST_PLAINTEXT}" | clevis encrypt trustee "${CLEVIS_CONFIG_RESTRICTED}" > "${TMP_DIR}/encrypted_restricted.jwe" 2> "${TMP_DIR}/encrypt_restricted.log"' \
+            1-255 "clevis encrypt with restricted key denied by policy"
+        rlRun "test ! -s '${TMP_DIR}/encrypted_restricted.jwe'" 0 "No encrypted blob written for the denied key"
+        if [[ -s "${TMP_DIR}/encrypt_restricted.log" ]]; then
+            rlLog "=== clevis encrypt stderr (restricted key) ==="
+            rlLog "$(cat "${TMP_DIR}/encrypt_restricted.log")"
+        fi
+    rlPhaseEnd
+
+    # ==================================================================
+    #   TEST 3: clevis decrypt must fail when KBS is unreachable
     # ==================================================================
     rlPhaseStartTest "clevis decrypt fails when KBS is stopped"
         if [[ -s "${TMP_DIR}/encrypted.jwe" ]]; then
@@ -163,8 +211,8 @@ rlJournalStart
         rlRun "rm -rf config"
         # Clean up filesystem artifacts (profile-specific paths); the AS
         # policy is only removed when this test created it (legacy profile)
-        rlRun "rm -f '${RESOURCE_FILE}' '${TRUSTEE_KBS_REPO_DIR}/tee_pubkey.pem'" \
-            0 "Remove test resource and TEE public key"
+        rlRun "rm -f '${RESOURCE_FILE}' '${RESTRICTED_FILE}' '${TRUSTEE_KBS_REPO_DIR}/tee_pubkey.pem'" \
+            0 "Remove test resources and TEE public key"
         if [[ "${TRUSTEE_KBS_PROFILE}" == "legacy" ]]; then
             rlRun "rm -f '${TRUSTEE_KBS_RESOURCE_POLICY_FILE}' '${TRUSTEE_KBS_AS_WORK_DIR}/opa/default.rego'" \
                 0 "Remove test policies"
